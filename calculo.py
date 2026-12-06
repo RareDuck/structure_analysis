@@ -1,0 +1,277 @@
+from Pynite import FEModel3D
+from Pynite.Rendering import Renderer
+from Pynite.PhysMember import PhysMember
+from Pynite.Section import Section
+from math import sqrt
+from scipy.optimize import brentq
+
+# PROJECT MACROS
+# Material and security constants
+FCK = 2.5
+FYK = 50.0
+FYK_2 = 40.0
+
+GAMMA_C = 1.5
+GAMMA_S = 1.15
+
+FCD = FCK / GAMMA_C
+FYD = FYK / GAMMA_S
+FYD_2 = FYK_2 / GAMMA_S
+
+# Section naming sufix constants
+BEAM = "Beam"
+PILAR = "Pilar"
+
+# Steel rebar data 
+#   € / m
+REBAR_PRICES = {
+    6: 0.29,
+    8: 0.45,
+    10: 0.64,
+    12: 0.87,
+    16: 1.55,
+    20: 2.42,
+    25: 3.39
+}
+#   mm
+REBAR_DIAMETER = {6, 8, 10, 12, 16, 20, 25}
+#   kg / m³
+REBAR_DENSITY = 7850
+
+
+# CUSTOM MODEL CLASS
+class FEModel2D(FEModel3D):
+    def __init__(self):
+        super().__init__()
+        E = 31_000_000  # kN/m²
+        nu = 0.2
+        G = E / (2 * (1 + nu))
+        rho = 25        # kN/m³
+
+        self.add_material("HA25", E, G, nu, rho)
+
+
+    def add_node(self, name:str, X: float, Y: float):
+        super().add_node(name, X, Y, 0)
+
+
+    def add_member(self, name: str, node_1: str, node_2:str , material: str, section: str) -> None:
+        n1 = self.nodes[node_1]
+        n2 = self.nodes[node_2]
+        self.members[name] = Member2D(self, name, n1, n2, material, section)
+        self.solution = None
+
+    def def_support(self, node_name: str, support_DX: bool, support_DY: bool, support_RZ: bool):
+        super().def_support(node_name, support_DX, support_DY, True, True, True, support_RZ)
+
+
+    def add_rectangular_section(self, nombre: str, b: float, h: float, c=0):
+        if nombre in self.sections:
+            raise NameError(f"Error: section name '{nombre}' already exists.")
+        self.sections[nombre] = RectangularSection(self, nombre, b, h, c)
+        self.solution = None
+
+
+    # FOR THIS METHOD TO WORK ITS VERY IMPORTANT FOR THE 
+    # PILAR AND BEAM MACROS TO BE ACCORDING TO THE SECTION
+    # NAMING CONSTANTS DESCRIBED ABOVE, FOR PROPPER NAMING,
+    # USE {BEAM + "_1"} AS SECTION NAME 
+    def size_all(self, combo):
+        for mem in list(self.members):
+            beam = self.members[mem]
+            beam.area_long = {}
+            if beam.section.name.startswith(PILAR):
+                area = beam.get_areas_long(combo, 3)
+                beam.area_long["extent"] = {"compression" : area[0],
+                                        "tension" : area[1]}
+            elif beam.section.name.startswith(BEAM):
+                for n in [1, 2, 4]:
+                    area = beam.get_beam_areas(combo, n)
+                    if n == 1:
+                        beam.area_long["support_1"] = {"compression" : area[0],
+                                                "tension" : area[1]}
+                    elif n == 2:
+                        beam.area_long["support_2"] = {"compression" : area[0],
+                                                "tension" : area[1]}
+                    else:
+                        beam.area_long["midspan"] = {"compression" : area[0],
+                                                "tension" : area[1]}
+
+
+#CUSTOM MEMBER CLASS
+class Member2D(PhysMember):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.area_long = {}
+        self.armados_trans = {}
+
+
+    def get_axial_x(self, value: float, combo: str) -> float:
+        return brentq(lambda x: self.axial(x, combo) - value, 0, self.L)
+
+
+    def get_shear_x(self, value: float, combo: str) -> float:
+        return brentq(lambda x: self.shear("Fy", x, combo) - value, 0, self.L)
+
+
+    def get_moment_x(self, value: float, combo: str) -> float:
+        return brentq(lambda x: self.moment("Mz", x) - value, 0, self.L)
+
+
+    def get_areas_long(self, combo: str, option=3) -> list[float]:
+        Med = self.__get_med(combo, option)
+        Ned = abs(self.axial(0, combo)) #Kn
+        h = self.section.h * 100 #cm
+        b = self.section.b * 100 #cm
+        c = self.section.c
+        d = h - c #cm
+        d_d2 = d - c #cm
+        e0 = Med / Ned
+
+        if e0 < h / 2:
+            out = self.__compresion_compuesta(abs(Med), Ned, h, b, d, d_d2, c, e0)
+        else:
+            out = self.__flexion_compuesta(abs(Med), Ned, h, b, d, d_d2, e0)
+        return out
+
+
+    def __get_med(beam, combo: str, option: int) -> float:
+        if option == 1:
+            Med = beam.moment("Mz", 0, combo) * 100 #kn cm
+        elif option == 2:
+            Med = beam.moment("Mz", beam.L(), combo) * 100 #kn cm
+        elif option == 3:
+            Med = max(beam.min_moment("Mz", combo), beam.max_moment("Mz", combo)) * 100 #kn
+        else:
+            mom_1 = beam.moment("Mz", 0, combo)
+            mom_2 = beam.moment("Mz", beam.L(), combo)
+            if mom_1 or mom_2 == beam.max_moment:
+                Med = beam.min_moment("Mz", combo) * 100 #kn cm
+            else:
+                Med = beam.max_moment("Mz", combo) * 100 #kn cm
+        return Med
+
+    @staticmethod
+    def __compresion_compuesta(Med, Ned, h, b, d, d_d2, c, e0):
+        e = d_d2 / 2 - e0
+        area = [0]
+        y = c + sqrt(c**2 + (Ned * e) / (0.5 * b * FCD))
+        us2 = Ned - FCD * b * y
+        if us2 <= 0:
+            area.append(0)
+        else:
+            area.append(us2 / FYD)
+        return area
+    
+    @staticmethod
+    def __flexion_compuesta(Med, Ned, h, b, d, d_d2, e0) -> list[float]:
+        e = e0 + d_d2 / 2
+        Med = Ned * e
+        Mlim = 0.375 * b * h**2 * FCD
+        area = []
+        if Med < Mlim:
+            area.append(0)
+            y = d * (1 - sqrt(1 - (Ned * e) / (0.5 * b * d**2 * FCD)))
+            us1 = FCD * b * y - Ned
+            area.append(us1 / FYD)
+        else:
+            us2 = (Ned * e - Mlim) / d_d2
+            area.append(us2 / FYD)
+            us1 = 0.5 * b * d * FYD + us2 - Ned
+            area.append(us1 / FYD)
+        return area
+
+
+    # TRANSVERSAL SIZING ANGEL ACUERDATE DE QUE TE QUEDASTE AQUI HACIENDO CODIGO 
+    def size_trans_min_max_s():
+    # ANGEL ACUERDATE DE QUE TE QUEDASTE AQUI HACIENDO CODIGO 
+
+    def get_rebar_s(self, combo: str, area: float) -> float:
+        c = self.section.c
+        h = self.section.h * 100
+        d = h - c
+        print(f"d = {d}")
+        z = 0.9 * d
+        fywk = 0.8 * FYD_2
+        Vrd = self.__get_vrd(combo)
+        print(f"Vrd = {Vrd}")
+        print(f"{area} * {z} * {fywk} / {Vrd}")
+        s = (area * z * fywk) / Vrd
+        print(f"s = {s}")
+        return s
+
+
+    def get_rebar_a(self, combo: str, s: float) -> float:
+        c = self.section.c
+        h = self.section.h * 100
+        d = h - c
+        print(f"d = {d}") 
+        z = 0.9 * d
+        fywk = 0.8 * FYD_2
+        Vrd = self.__get_vrd(combo)
+        print(f"Vrd = {Vrd}")
+        A = (s * Vrd) / (z * fywk)
+        print(f"A = {A}")
+        return A
+
+
+    def __get_vrd(self, combo: str) -> float:
+        vmin = abs(self.min_shear("Fy", combo))
+        vmax = self.max_shear("Fy", combo)
+        return max(vmin, vmax)
+
+
+# CUSTOM SECTION CLASS
+class RectangularSection(Section):
+    def __init__(self, model, name: str, b: float, h: float, c: float):
+        A = b * h
+        Iy = h * b**3 / 12
+        Iz = b * h**3 / 12
+        super().__init__(model, name, A, Iy, Iz, 1)
+        self.b = b
+        self.h = h
+        self.w = b * h**2 / 6
+        self.c = c # recubrimiento en cm
+
+
+
+# GUARDAR DIAGRAMAS 
+def print_model(modelo, combo, nombre, diagram, scale):
+    visor = Renderer(modelo)
+    visor.combo_name = combo
+    visor.diagram_scale = scale
+    visor.member_diagrams = diagram
+    visor.render_loads = False
+    visor.annotation_size = 0.05
+    visor.theme = "print"
+    visor.screenshot(nombre + ".png", interact=False, reset_camera=True)
+
+def print_cortantes(modelo, combo, nombre, scale=5):
+    print_model(modelo, combo, nombre, "Fy", scale)
+
+def print_axiles(modelo, combo, nombre, scale=5):
+    print_model(modelo, combo, nombre, "Fx", scale)
+
+def print_momentos(modelo, combo, nombre, scale=5):
+    print_model(modelo, combo, nombre, "Mz", scale)
+
+# MOSTRAR DIAGRAMAS 
+def show_model(modelo, combo:str, diagram:str, scale):
+    visor = Renderer(modelo)
+    visor.combo_name = combo
+    visor.diagram_scale = scale
+    visor.member_diagrams = diagram
+    visor.render_loads = False
+    visor.annotation_size = 0.05
+    visor.theme = "print"
+    visor.render_model()
+
+def show_cortantes(modelo, combo:str, scale=5):
+    show_model(modelo, combo, "Fy", scale)
+
+def show_axiles(modelo, combo:str, scale=5):
+    show_model(modelo, combo, "Fx", scale)
+
+def show_momentos(modelo, combo:str, scale=5):
+    show_model(modelo, combo, "Mz", scale)
+
