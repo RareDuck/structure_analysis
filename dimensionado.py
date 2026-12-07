@@ -55,8 +55,9 @@ model.add_load_combo("Concargas", {"concargas": 1})
 
 model.analyze_linear()
 
-a = model.members["DE"].get_rebar_a("Concargas", 30)
-s = model.members["DE"].get_rebar_s("Concargas", 2)
+a = model.members["DE"]
+a.size_trans_min_max_s("Concargas")
+for 
 
 
 

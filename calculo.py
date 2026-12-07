@@ -38,6 +38,10 @@ REBAR_DIAMETER = {6, 8, 10, 12, 16, 20, 25}
 #   kg / m³
 REBAR_DENSITY = 7850
 
+# MIN_MAX STRATEGY
+MIN_TRANS_REBAR_S = 15 # cm
+MAX_TRANS_REBAR_S = 30 # cm
+
 
 # CUSTOM MODEL CLASS
 class FEModel2D(FEModel3D):
@@ -49,6 +53,20 @@ class FEModel2D(FEModel3D):
         rho = 25        # kN/m³
 
         self.add_material("HA25", E, G, nu, rho)
+
+
+    @classmethod
+    def autocad_import(cls, content) -> FEModel2D:
+        model = cls()
+        for name, point in content["nodes"].items():
+            model.add_node(name, point[0], point[1])
+        for name, sup in content["supports"].items():
+            model.def_support(name, sup[0], sup[1], sup[2])
+        for name, sides in content["sections"].items():
+            model.add_rectangular_section(name, sides[0], sides[1])
+        for name, nodes in content["members"].items():
+            model.add_member(name, nodes[0], nodes[1], "HA25", nodes[2])
+        return model
 
 
     def add_node(self, name:str, X: float, Y: float):
@@ -97,13 +115,57 @@ class FEModel2D(FEModel3D):
                         beam.area_long["midspan"] = {"compression" : area[0],
                                                 "tension" : area[1]}
 
+    
+    # SAVE DIAGRAMS AS PNG
+    def print_model(self, combo, nombre, diagram, scale):
+        visor = Renderer(self)
+        visor.combo_name = combo
+        visor.diagram_scale = scale
+        visor.member_diagrams = diagram
+        visor.render_loads = False
+        visor.annotation_size = 0.05
+        visor.theme = "print"
+        visor.screenshot(nombre + ".png", interact=False, reset_camera=True)
+
+
+    def print_cortantes(self, combo, nombre, scale=5):
+        self.print_model(self, combo, nombre, "Fy", scale)
+
+
+    def print_axiles(self, combo, nombre, scale=5):
+        self.print_model(self, combo, nombre, "Fx", scale)
+
+
+    def print_momentos(self, combo, nombre, scale=5):
+        self.print_model(self, combo, nombre, "Mz", scale)
+
+
+    # SHOW DIAGRAMAS 
+    def show_model(self, combo:str, diagram:str, scale):
+        visor = Renderer(self)
+        visor.combo_name = combo
+        visor.diagram_scale = scale
+        visor.member_diagrams = diagram
+        visor.render_loads = False
+        visor.annotation_size = 0.05
+        visor.theme = "print"
+        visor.render_model()
+
+    def show_cortantes(self, combo:str, scale=5):
+        self.show_model(combo, "Fy", scale)
+
+    def show_axiles(self, combo:str, scale=5):
+        self.show_model(combo, "Fx", scale)
+
+    def show_momentos(self, combo:str, scale=5):
+        self.show_model(combo, "Mz", scale)
 
 #CUSTOM MEMBER CLASS
 class Member2D(PhysMember):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.area_long = {}
-        self.armados_trans = {}
+        self.area_trans = {}
 
 
     def get_axial_x(self, value: float, combo: str) -> float:
@@ -123,9 +185,9 @@ class Member2D(PhysMember):
         Ned = abs(self.axial(0, combo)) #Kn
         h = self.section.h * 100 #cm
         b = self.section.b * 100 #cm
-        c = self.section.c
-        d = h - c #cm
-        d_d2 = d - c #cm
+        c = self.section.c #cm
+        d = self.section.d #cm
+        d_d2 = self.section.d_d2 # cm
         e0 = Med / Ned
 
         if e0 < h / 2:
@@ -182,14 +244,10 @@ class Member2D(PhysMember):
         return area
 
 
-    # TRANSVERSAL SIZING ANGEL ACUERDATE DE QUE TE QUEDASTE AQUI HACIENDO CODIGO 
-    def size_trans_min_max_s():
-    # ANGEL ACUERDATE DE QUE TE QUEDASTE AQUI HACIENDO CODIGO 
-
     def get_rebar_s(self, combo: str, area: float) -> float:
         c = self.section.c
         h = self.section.h * 100
-        d = h - c
+        d = self.section.d * 100
         print(f"d = {d}")
         z = 0.9 * d
         fywk = 0.8 * FYD_2
@@ -204,7 +262,7 @@ class Member2D(PhysMember):
     def get_rebar_a(self, combo: str, s: float) -> float:
         c = self.section.c
         h = self.section.h * 100
-        d = h - c
+        d = self.section.d * 100
         print(f"d = {d}") 
         z = 0.9 * d
         fywk = 0.8 * FYD_2
@@ -228,50 +286,15 @@ class RectangularSection(Section):
         Iy = h * b**3 / 12
         Iz = b * h**3 / 12
         super().__init__(model, name, A, Iy, Iz, 1)
-        self.b = b
-        self.h = h
-        self.w = b * h**2 / 6
-        self.c = c # recubrimiento en cm
+        self.c = c # cm
+        self.b = b # m
+        self.h = h # m
+        self.d = h * 100 - c # cm
+        self.d_d2 = h / 100 - 2 * c # cm
+        self.w = b * 100 * (h * 100)**2 / 6 # cm
 
 
 
-# GUARDAR DIAGRAMAS 
-def print_model(modelo, combo, nombre, diagram, scale):
-    visor = Renderer(modelo)
-    visor.combo_name = combo
-    visor.diagram_scale = scale
-    visor.member_diagrams = diagram
-    visor.render_loads = False
-    visor.annotation_size = 0.05
-    visor.theme = "print"
-    visor.screenshot(nombre + ".png", interact=False, reset_camera=True)
 
-def print_cortantes(modelo, combo, nombre, scale=5):
-    print_model(modelo, combo, nombre, "Fy", scale)
 
-def print_axiles(modelo, combo, nombre, scale=5):
-    print_model(modelo, combo, nombre, "Fx", scale)
-
-def print_momentos(modelo, combo, nombre, scale=5):
-    print_model(modelo, combo, nombre, "Mz", scale)
-
-# MOSTRAR DIAGRAMAS 
-def show_model(modelo, combo:str, diagram:str, scale):
-    visor = Renderer(modelo)
-    visor.combo_name = combo
-    visor.diagram_scale = scale
-    visor.member_diagrams = diagram
-    visor.render_loads = False
-    visor.annotation_size = 0.05
-    visor.theme = "print"
-    visor.render_model()
-
-def show_cortantes(modelo, combo:str, scale=5):
-    show_model(modelo, combo, "Fy", scale)
-
-def show_axiles(modelo, combo:str, scale=5):
-    show_model(modelo, combo, "Fx", scale)
-
-def show_momentos(modelo, combo:str, scale=5):
-    show_model(modelo, combo, "Mz", scale)
 
