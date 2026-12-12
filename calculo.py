@@ -19,8 +19,8 @@ FYD = FYK / GAMMA_S
 FYD_2 = FYK_2 / GAMMA_S
 
 # Section naming sufix constants
-BEAM = "Beam"
-PILAR = "Pilar"
+BEAM = "VIGA"
+PILAR = "PILAR"
 
 # Steel rebar data 
 #   € / m
@@ -56,7 +56,13 @@ class FEModel2D(FEModel3D):
 
 
     @classmethod
-    def autocad_import(cls, content) -> FEModel2D:
+    def autocad_import(cls, file_path: str) -> FEModel2D:
+        file = open(file_path, "r")
+        text = file.read()
+        file.close()
+        content = {}
+        exec(text, content)
+        content = content["parse"]
         model = cls()
         for name, point in content["nodes"].items():
             model.add_node(name, point[0], point[1])
@@ -66,6 +72,12 @@ class FEModel2D(FEModel3D):
             model.add_rectangular_section(name, sides[0], sides[1])
         for name, nodes in content["members"].items():
             model.add_member(name, nodes[0], nodes[1], "HA25", nodes[2])
+        for name, lst in content["node_loads"].items():
+            model.add_node_load(lst[0], lst[1], lst[2], case=lst[3])
+        for name, lst in content["member_loads"]["point"].items():
+            model.add_member_pt_load(lst[0], lst[1], lst[2], lst[3], case=lst[4])
+        for name, lst in content["member_loads"]["distributed"].items():
+            model.add_member_dist_load(lst[0], lst[1], lst[2], lst[3], lst[4], lst[5], case=lst[6])
         return model
 
 
@@ -78,6 +90,10 @@ class FEModel2D(FEModel3D):
         n2 = self.nodes[node_2]
         self.members[name] = Member2D(self, name, n1, n2, material, section)
         self.solution = None
+
+
+    def add_member_uniform_load(self, name: str, direction: str, value: float, case: str="Case_1") -> None:
+        self.add_member_dist_load(name, direction, value, value, case=case)
 
     def def_support(self, node_name: str, support_DX: bool, support_DY: bool, support_RZ: bool):
         super().def_support(node_name, support_DX, support_DY, True, True, True, support_RZ)
@@ -99,12 +115,17 @@ class FEModel2D(FEModel3D):
             beam = self.members[mem]
             beam.area_long = {}
             if beam.section.name.startswith(PILAR):
-                area = beam.get_areas_long(combo, 3)
-                beam.area_long["extent"] = {"compression" : area[0],
-                                        "tension" : area[1]}
+                for n in [1, 2]:
+                    area = beam.get_areas_long(combo, n)
+                    if n == 1:
+                        beam.area_long["support_1"] = {"compression" : area[0],
+                                                "tension" : area[1]}
+                    elif n == 2:
+                        beam.area_long["support_2"] = {"compression" : area[0],
+                                                "tension" : area[1]}
             elif beam.section.name.startswith(BEAM):
-                for n in [1, 2, 4]:
-                    area = beam.get_beam_areas(combo, n)
+                for n in [1, 2, 3]:
+                    area = beam.get_areas_long(combo, n)
                     if n == 1:
                         beam.area_long["support_1"] = {"compression" : area[0],
                                                 "tension" : area[1]}
@@ -129,15 +150,15 @@ class FEModel2D(FEModel3D):
 
 
     def print_cortantes(self, combo, nombre, scale=5):
-        self.print_model(self, combo, nombre, "Fy", scale)
+        self.print_model(combo, nombre, "Fy", scale)
 
 
     def print_axiles(self, combo, nombre, scale=5):
-        self.print_model(self, combo, nombre, "Fx", scale)
+        self.print_model(combo, nombre, "Fx", scale)
 
 
     def print_momentos(self, combo, nombre, scale=5):
-        self.print_model(self, combo, nombre, "Mz", scale)
+        self.print_model(combo, nombre, "Mz", scale)
 
 
     # SHOW DIAGRAMAS 
@@ -181,7 +202,7 @@ class Member2D(PhysMember):
 
 
     def get_areas_long(self, combo: str, option=3) -> list[float]:
-        Med = self.__get_med(combo, option)
+        Med = abs(self.__get_med(combo, option))
         Ned = abs(self.axial(0, combo)) #Kn
         h = self.section.h * 100 #cm
         b = self.section.b * 100 #cm
@@ -190,7 +211,7 @@ class Member2D(PhysMember):
         d_d2 = self.section.d_d2 # cm
         e0 = Med / Ned
 
-        if e0 < h / 2:
+        if e0 <= d_d2 / 2:
             out = self.__compresion_compuesta(abs(Med), Ned, h, b, d, d_d2, c, e0)
         else:
             out = self.__flexion_compuesta(abs(Med), Ned, h, b, d, d_d2, e0)
@@ -202,8 +223,6 @@ class Member2D(PhysMember):
             Med = beam.moment("Mz", 0, combo) * 100 #kn cm
         elif option == 2:
             Med = beam.moment("Mz", beam.L(), combo) * 100 #kn cm
-        elif option == 3:
-            Med = max(beam.min_moment("Mz", combo), beam.max_moment("Mz", combo)) * 100 #kn
         else:
             mom_1 = beam.moment("Mz", 0, combo)
             mom_2 = beam.moment("Mz", beam.L(), combo)
@@ -246,32 +265,28 @@ class Member2D(PhysMember):
 
     def get_rebar_s(self, combo: str, area: float) -> float:
         c = self.section.c
-        h = self.section.h * 100
-        d = self.section.d * 100
-        print(f"d = {d}")
+        d = self.section.d
         z = 0.9 * d
         fywk = 0.8 * FYD_2
         Vrd = self.__get_vrd(combo)
-        print(f"Vrd = {Vrd}")
-        print(f"{area} * {z} * {fywk} / {Vrd}")
         s = (area * z * fywk) / Vrd
-        print(f"s = {s}")
         return s
 
 
     def get_rebar_a(self, combo: str, s: float) -> float:
         c = self.section.c
-        h = self.section.h * 100
-        d = self.section.d * 100
-        print(f"d = {d}") 
+        d = self.section.d
         z = 0.9 * d
         fywk = 0.8 * FYD_2
         Vrd = self.__get_vrd(combo)
-        print(f"Vrd = {Vrd}")
         A = (s * Vrd) / (z * fywk)
-        print(f"A = {A}")
         return A
 
+
+    def get_max_s(self) -> float:
+        a = 30.0
+        b = 0.75 * self.section.d
+        return (min(a, b))
 
     def __get_vrd(self, combo: str) -> float:
         vmin = abs(self.min_shear("Fy", combo))
@@ -290,7 +305,7 @@ class RectangularSection(Section):
         self.b = b # m
         self.h = h # m
         self.d = h * 100 - c # cm
-        self.d_d2 = h / 100 - 2 * c # cm
+        self.d_d2 = h * 100 - 2 * c # cm
         self.w = b * 100 * (h * 100)**2 / 6 # cm
 
 
