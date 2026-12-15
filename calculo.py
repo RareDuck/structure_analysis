@@ -56,7 +56,7 @@ class FEModel2D(FEModel3D):
 
 
     @classmethod
-    def autocad_import(cls, file_path: str) -> FEModel2D:
+    def autocad_import(cls, file_path: str, c=0) -> FEModel2D:
         file = open(file_path, "r")
         text = file.read()
         file.close()
@@ -69,7 +69,7 @@ class FEModel2D(FEModel3D):
         for name, sup in content["supports"].items():
             model.def_support(name, sup[0], sup[1], sup[2])
         for name, sides in content["sections"].items():
-            model.add_rectangular_section(name, sides[0], sides[1])
+            model.add_rectangular_section(name, sides[0], sides[1], c)
         for name, nodes in content["members"].items():
             model.add_member(name, nodes[0], nodes[1], "HA25", nodes[2])
         for name, lst in content["node_loads"].items():
@@ -226,7 +226,7 @@ class Member2D(PhysMember):
         else:
             mom_1 = beam.moment("Mz", 0, combo)
             mom_2 = beam.moment("Mz", beam.L(), combo)
-            if mom_1 or mom_2 == beam.max_moment:
+            if mom_1 == beam.max_moment("Mz", combo) or mom_2 == beam.max_moment("Mz", combo):
                 Med = beam.min_moment("Mz", combo) * 100 #kn cm
             else:
                 Med = beam.max_moment("Mz", combo) * 100 #kn cm
@@ -235,20 +235,22 @@ class Member2D(PhysMember):
     @staticmethod
     def __compresion_compuesta(Med, Ned, h, b, d, d_d2, c, e0):
         e = d_d2 / 2 - e0
-        area = [0]
+        area = []
         y = c + sqrt(c**2 + (Ned * e) / (0.5 * b * FCD))
         us2 = Ned - FCD * b * y
-        if us2 <= 0:
-            area.append(0)
+        if y > h:
+            area.append(((Ned - b * h * FCD) / 2 - Med / d_d2) / FYD)
+            area.append(((Ned - b * h * FCD) / 2 + Med / d_d2) / FYD)
         else:
-            area.append(us2 / FYD)
+            area.append(0)
+            area.append(max(0, us2 / FYD))
         return area
     
     @staticmethod
     def __flexion_compuesta(Med, Ned, h, b, d, d_d2, e0) -> list[float]:
         e = e0 + d_d2 / 2
         Med = Ned * e
-        Mlim = 0.375 * b * h**2 * FCD
+        Mlim = 0.375 * b * d**2 * FCD
         area = []
         if Med < Mlim:
             area.append(0)
@@ -258,7 +260,7 @@ class Member2D(PhysMember):
         else:
             us2 = (Ned * e - Mlim) / d_d2
             area.append(us2 / FYD)
-            us1 = 0.5 * b * d * FYD + us2 - Ned
+            us1 = 0.5 * b * d * FCD + us2 - Ned
             area.append(us1 / FYD)
         return area
 

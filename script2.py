@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resumen de cálculo estructural en dos A4 horizontales (cuatro dibujos).
+"""Resumen de cálculo estructural en un A4 vertical: momentos, axiles y armado longitudinal.
 
 Uso: ./script2.py porticos/PORTICO_1.txt --recubrimiento 3.5
      ./script2.py porticos/PORTICO_1.txt -o resumen.pdf
@@ -28,7 +28,7 @@ GOLD = '#95651c'
 FACTORES = {'concarga': 1.35, 'sobrecarga': 1.5}
 
 # Estilo aprobado de los diagramas GLOBALES (grosores, textos y offsets en pt).
-# Los tres comparten las líneas de M; las escalas se conservan por separado.
+# Los diagramas comparten las líneas de M; las escalas se conservan por separado.
 ESTILO_DIAGRAMAS = {
     'structure': 0.30, 'outline': 0.20, 'connector': 0.10,
     'font': 8, 'offset': 7, 'endOffset': 8, 'decimals': 2,
@@ -38,9 +38,20 @@ ESTILO_DIAGRAMAS = {
 }
 DIAGRAMAS = {
     'M': dict(ESTILO_DIAGRAMAS, scale=1.05),
-    'V': dict(ESTILO_DIAGRAMAS, scale=1.00),
     'N': dict(ESTILO_DIAGRAMAS, scale=1.00),
 }
+
+# TAMAÑO DEL DIBUJO EN EL PAPEL (no modifica la escala de esfuerzos).
+# 1.00 = caja original; 1.50 = ampliación máxima solicitada, limitada al panel.
+# M = momentos, N = axiles, A = armado longitudinal.
+TAMANO_DIAGRAMAS = {'M': 1.50, 'N': 1.50, 'A': 1.50}
+# Reducir este factor aprovecha mejor el espacio blanco alrededor de la estructura.
+# 1.00 = márgenes originales; 0.10 = margen mínimo solicitado (antes de autoencuadrar).
+MARGEN_DIAGRAMAS = {'M': 0.10, 'N': 0.10, 'A': 0.10}
+# Tipografía independiente por dibujo (pt).
+FUENTE_DIAGRAMAS = {'M': 8.0, 'N': 8.0, 'A': 8.0}
+for _kind in DIAGRAMAS:
+    DIAGRAMAS[_kind]['font'] = FUENTE_DIAGRAMAS[_kind]
 
 
 def numero(value):
@@ -122,10 +133,10 @@ def muestras(member, kind, combo):
     xx = np.array(sorted(set(xx)))
     if kind == 'M':
         yy = [member.moment('Mz', float(x), combo) for x in xx]
-    elif kind == 'V':
-        yy = [member.shear('Fy', float(x), combo) for x in xx]
-    else:
+    elif kind == 'N':
         yy = [member.axial(float(x), combo) for x in xx]
+    else:
+        raise ValueError(f'Diagrama no admitido: {kind}')
     yy = np.asarray(yy, dtype=float)
     if not np.all(np.isfinite(yy)):
         raise ValueError(f'Esfuerzos no finitos en {member.name}')
@@ -143,6 +154,10 @@ def dibujar_esfuerzos(ax, model, kind):
     bounds = [lo, hi]
     for name, m in model.members.items():
         a, b, L, t, n = geometria(m)
+        # Mz usa los ejes locales de PyNite, no la normal i->j arbitraria.
+        # En vigas horizontales +y local apunta arriba en ambos sentidos.
+        if kind == 'M':
+            n = np.asarray(m.T()[1, :2], dtype=float)
         xx, yy = data[name]
         # Interpolar los cruces por cero para cerrar los rellenos exactamente.
         cross = np.flatnonzero(yy[:-1] * yy[1:] < 0)
@@ -193,7 +208,7 @@ def dibujar_esfuerzos(ax, model, kind):
             text = f"{value:.{cfg['decimals']}f}".replace('.', ',')
             bbox = dict(fc='white',ec='none',alpha=.93,pad=.45) if cfg['background'] else None
             ax.annotate(text, off[k], xytext=tuple(shift), textcoords='offset points',
-                        ha='center', va='center', fontsize=cfg['font'], color='#111111',
+                        ha='center', va='center', fontsize=FUENTE_DIAGRAMAS[kind], color='#111111',
                         zorder=7,bbox=bbox)
         if cfg['connector'] > 0:
             for k in [0,-1]:
@@ -201,9 +216,9 @@ def dibujar_esfuerzos(ax, model, kind):
                         color='#555555',lw=cfg['connector'],zorder=2)
     dibujar_ejes(ax, model, cfg)
     # Mantener encuadre anterior como mínimo, ampliar si una escala lo requiere.
-    oldpad=max(span*.06,shortest*.35)
+    oldpad=max(span*.06,shortest*.35)*MARGEN_DIAGRAMAS[kind]
     points=np.asarray(bounds)
-    pad=max(shortest*.18,span*.035)
+    pad=max(shortest*.18,span*.035)*MARGEN_DIAGRAMAS[kind]
     low=np.minimum(lo-oldpad,points.min(axis=0)-pad)
     high=np.maximum(hi+oldpad,points.max(axis=0)+pad)
     ax.set_xlim(low[0],high[0]);ax.set_ylim(low[1],high[1])
@@ -344,23 +359,8 @@ def calcular_armados(model, lib):
             zone = datos_longitudinales(member, COMBO, opt, lib)
             zone.update(option=opt, key=key, label=label)
             zones.append(zone)
-        # Se llama al método original, no a una fórmula alternativa.
-        if tipo == 'pilar':
-            if not hasattr(member, 'get_max_s'):
-                raise AttributeError(f'{name}: falta Member2D.get_max_s() en tu calculo.py actualizado.')
-            try:
-                s = float(member.get_max_s())
-            except AttributeError as exc:
-                raise AttributeError(f'{name}: get_max_s() no puede acceder a sus atributos; comprueba self.d frente a self.section.d en calculo.py.') from exc
-        else:
-            s = S_VIGA
-        if not math.isfinite(s) or s <= 0:
-            raise ValueError(f'{name}: separación de cálculo inválida: {s}')
-        Vrd = member._Member2D__get_vrd(COMBO)
-        Asw = member.get_rebar_a(COMBO, s)
-        if not all(math.isfinite(float(v)) for v in (Vrd, Asw)):
-            raise ValueError(f'{name}: armado transversal no finito')
-        results[name] = dict(tipo=tipo, zones=zones, s=s, Vrd=Vrd, Asw=Asw)
+        # Solo armado longitudinal: no se calcula Asw ni separación de cercos.
+        results[name] = dict(tipo=tipo, zones=zones)
         for zone in zones:
             if zone['error']:
                 print(f'AVISO {name}, {zone["label"]} (opción {zone["option"]}): {zone["error"]}')
@@ -403,45 +403,55 @@ def caras_armado_pilar(member, zone, combo=COMBO):
 
 
 
-# A4 horizontal: 297 x 210 mm. Dos paneles de 148,5 mm por página.
+# A4 vertical: 210 x 297 mm. Tres paneles en una página.
 # Los tamaños de letra y grosores están en puntos, como en script.py.
-S_VIGA = 15.0
 RED, GREEN, GOLD = '#a83c36', '#19735a', '#95651c'
-ARMADO_FONT = 7.5
 
 
-def hoja_resumen(path, page, recubrimiento, preview=False):
-    fig = plt.figure(figsize=(297/25.4, 210/25.4), facecolor='white')
-    fig.text(.040, .948, 'CÁLCULO ESTRUCTURAL  /  PÓRTICOS 2D', fontsize=9, weight='bold', color=MUTED)
-    fig.text(.040, .909, path.stem + '  ·  Resumen de cálculo', fontsize=17, weight='bold', color=INK)
-    fig.text(.960, .949, f'c = {numero(recubrimiento)} cm', ha='right', fontsize=9, color=MUTED)
+def hoja_resumen(path, page, total, recubrimiento, preview=False):
+    """Crea una página A4 vertical con cabecera y pie homogéneos."""
+    fig = plt.figure(figsize=(210/25.4, 297/25.4), facecolor='white')
+    fig.text(.060, .968, 'CÁLCULO ESTRUCTURAL  /  PÓRTICOS 2D', fontsize=9, weight='bold', color=MUTED)
+    fig.text(.060, .940, path.stem + '  ·  Resumen gráfico', fontsize=17, weight='bold', color=INK)
+    fig.text(.940, .968, f'c = {numero(recubrimiento)} cm', ha='right', fontsize=9, color=MUTED)
     if preview:
-        fig.text(.960, .911, 'PRUEBA DE MAQUETACIÓN', ha='right', fontsize=8, weight='bold', color=GOLD)
-    for y in (.885, .065):
-        fig.add_artist(Line2D([.040,.960],[y,y],transform=fig.transFigure,color='#b6c4d2',lw=.8))
-    fig.add_artist(Line2D([.5,.5],[.085,.866],transform=fig.transFigure,color='#d4dce4',lw=.55))
-    fig.text(.040,.034,'RIGIDEZ · 1,35 concarga + 1,50 sobrecarga · análisis lineal',fontsize=8,color=MUTED)
-    fig.text(.960,.034,f'{page:02d} / 02',ha='right',fontsize=9,weight='bold',color=INK)
+        fig.text(.940, .940, 'PRUEBA DE MAQUETACIÓN', ha='right', fontsize=8, weight='bold', color=GOLD)
+    for y in (.920, .060):
+        fig.add_artist(Line2D([.060, .940], [y, y], transform=fig.transFigure, color='#b6c4d2', lw=.8))
+    fig.text(.060, .030, 'RIGIDEZ · 1,35 concarga + 1,50 sobrecarga · análisis lineal', fontsize=8, color=MUTED)
+    fig.text(.940, .030, f'{page:02d} / {total:02d}', ha='right', fontsize=9, weight='bold', color=INK)
     return fig
 
 
-def panel(fig, index, title, unit, model, predim=False):
-    x = .040 + .5*index
-    fig.text(x,.846,title,fontsize=15,weight='bold',color=INK)
-    fig.text(x,.817,unit,fontsize=9,color=MUTED)
-    # Dejar espacio inferior para la leyenda fuera de la geometría.
-    ax = fig.add_axes([x+.008, .166, .404, .635])
+# Cajas editables [x, y, ancho, alto] en fracciones del folio (origen abajo a la izquierda).
+# Momentos y axiles arriba; armado longitudinal a todo el ancho abajo.
+PAGE_RECTS = {
+    'M': [0.06, 0.565, 0.425, 0.30],
+    'N': [0.515, 0.565, 0.425, 0.30],
+    'A': [0.06, 0.125, 0.88, 0.375],
+}
+
+
+def panel(fig, rect, title, unit, kind):
+    """Crea un panel escalable dentro de la reserva indicada."""
+    x, y, w, h = rect
+    fig.text(x, y + h + 0.036, title, fontsize=15, weight='bold', color=INK)
+    fig.text(x, y + h + 0.016, unit, fontsize=9, color=MUTED)
+    factor = TAMANO_DIAGRAMAS[kind]
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError(f'Tamaño de {kind} inválido: {factor}')
+    # 1.50 llena prácticamente toda la reserva; valores menores encogen el dibujo.
+    ratio = min(max(factor / 1.50, 0.20), 1.00)
+    aw = w * ratio
+    ah = h * ratio
+    ax = fig.add_axes([x + (w - aw) / 2, y + (h - ah) / 2, aw, ah])
     ax.set_aspect('equal', adjustable='box')
     ax.set_axis_off()
     return ax
 
 
-def ajustar_etiquetas(ax):
-    """Separación mínima de cifras de esfuerzos en media página.
-
-    Conserva el offset aprobado como posición inicial. Solo desplaza las
-    etiquetas que se solapan con otra cifra; no cambia el valor ni su signo.
-    """
+def ajustar_etiquetas(ax, armado=False):
+    """Separación mínima de cifras dentro del panel."""
     fig=ax.figure
     fig.canvas.draw()
     renderer=fig.canvas.get_renderer()
@@ -452,7 +462,13 @@ def ajustar_etiquetas(ax):
         start=np.asarray(label.get_position(),float)
         candidates=[(0,0)]
         for d in (4,8,12,16,20,24):
-            candidates.extend([(0,d),(0,-d),(d,0),(-d,0),(d,d),(-d,d),(d,-d),(-d,-d)])
+            if armado:
+                if label.get_va() in ('top', 'bottom'):
+                    candidates.extend([(d,0),(-d,0)])
+                else:
+                    candidates.extend([(0,d),(0,-d)])
+            else:
+                candidates.extend([(0,d),(0,-d),(d,0),(-d,0),(d,d),(-d,d),(d,-d),(-d,-d)])
         for dx,dy in candidates:
             label.set_position(tuple(start+np.array([dx,dy])))
             box=label.get_window_extent(renderer).expanded(1.05,1.10)
@@ -461,26 +477,46 @@ def ajustar_etiquetas(ax):
         placed.append(box)
 
 
-def dibujar_predimensionado(ax, model, results):
-    """Áreas teóricas del mismo cálculo que las fichas, sin redimensionar.
+def encuadrar_etiquetas(ax):
+    """Amplía límites si las etiquetas no caben en su reserva."""
+    fig = ax.figure
+    for _ in range(12):
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        reserved = ax.get_position(original=True).transformed(fig.transFigure)
+        boxes = [text.get_window_extent(renderer) for text in ax.texts
+                 if text.get_visible() and text.get_text()]
+        if not boxes:
+            return
+        guard = 2 * fig.dpi / 72
+        left = max(0., reserved.x0 + guard - min(b.x0 for b in boxes))
+        right = max(0., max(b.x1 for b in boxes) - reserved.x1 + guard)
+        bottom = max(0., reserved.y0 + guard - min(b.y0 for b in boxes))
+        top = max(0., max(b.y1 for b in boxes) - reserved.y1 + guard)
+        if max(left, right, bottom, top) < .5:
+            return
+        x0, x1 = ax.get_xlim(); y0, y1 = ax.get_ylim()
+        actual = ax.get_window_extent(renderer)
+        sx = (x1-x0)/actual.width; sy = (y1-y0)/actual.height
+        ax.set_xlim(x0-left*sx*1.25, x1+right*sx*1.25)
+        ax.set_ylim(y0-bottom*sy*1.25, y1+top*sy*1.25)
+    print('AVISO: algunas etiquetas pueden no caber en el panel; revisar el PDF.')
 
-    Vigas: pares As1/As2 por zona, no asignados automáticamente a una cara.
-    Pilares: As1 y As2 a las caras según el signo local del momento, igual que
-    en script.py. Armadura transversal: Asw / s en el centro de cada barra.
-    """
+
+def dibujar_predimensionado(ax, model, results):
+    """Áreas teóricas del mismo cálculo que las fichas, sin redimensionar."""
     lo,hi,span,shortest=marco(model)
-    centre=(lo+hi)/2
     cfg=DIAGRAMAS['M']
-    # Margen extra para números en ambas caras de los pilares.
-    pad=max(shortest*.85,span*.13)
+    pad=max(shortest*.85,span*.13)*MARGEN_DIAGRAMAS['A']
     ax.set_xlim(lo[0]-pad,hi[0]+pad)
-    ax.set_ylim(lo[1]-shortest*.48,hi[1]+shortest*.48)
+    ax.set_ylim(lo[1]-shortest*.48*MARGEN_DIAGRAMAS['A'],
+                hi[1]+shortest*.48*MARGEN_DIAGRAMAS['A'])
     dibujar_ejes(ax,model,cfg)
     def val(z,key):
         return fmt(z[key]) if z['areas'] is not None else '—'
     def label(txt,p,offset,color='#242a31',ha='center',va='center'):
         return ax.annotate(txt,p,xytext=tuple(offset),textcoords='offset points',
-                           ha=ha,va=va,fontsize=ARMADO_FONT,color=color,zorder=7,
+                           ha=ha,va=va,fontsize=FUENTE_DIAGRAMAS['A'],color=color,zorder=7,
                            bbox=dict(fc='white',ec='none',pad=.12))
     def tick(p,t,side,length,color):
         q=p+side*shortest*.027
@@ -490,9 +526,7 @@ def dibujar_predimensionado(ax, model, results):
         a,b,L,t,n=geometria(m)
         result=results[name]; zones=result['zones']
         up=n if n[1]>=0 else -n
-        outward=n if np.dot((a+b)/2-centre,n)>=0 else -n
         if result['tipo']=='viga':
-            # Las tres estaciones se conservan en el orden local i->j.
             for f,z in zip((.15,.5,.85),zones):
                 p=a+t*L*f
                 side=-up if z['key']=='midspan' else up
@@ -500,9 +534,7 @@ def dibujar_predimensionado(ax, model, results):
                 tick(p,t,side,L*.13,color)
                 label(val(z,'As1')+' / '+val(z,'As2'),p,side*6,color,
                       va='bottom' if side[1]>=0 else 'top')
-            label(fmt(result['Asw'])+' / '+fmt(result['s']),(a+b)/2,up*18,GOLD)
         else:
-            # Base/cabeza se determinan por altura, no por el orden del TXT.
             low,high=sorted([a,b],key=lambda v:v[1])
             axis=(high-low)/L
             for f,z in zip((.33,.79),zones):
@@ -512,33 +544,33 @@ def dibujar_predimensionado(ax, model, results):
                     color=GREEN if key=='As1' else RED
                     tick(p,axis,side,L*.13,color)
                     label(val(z,key),p,side*6,color,ha='right' if side[0]<0 else 'left')
-            label(fmt(result['Asw'])+' / '+fmt(result['s']),(a+b)/2,outward*9,GOLD,
-                  ha='left' if outward[0]>.25 else 'right' if outward[0]<-.25 else 'center')
     return ax
 
 
 def paginas_resumen(model, path, results, recubrimiento, preview=False):
+    fig=hoja_resumen(path,1,1,recubrimiento,preview)
     labels={'M':('Momentos flectores','Mz [kN·m]'),
-            'V':('Esfuerzos cortantes','Fy [kN]'),
             'N':('Esfuerzos axiles','N [kN]')}
-    for page,kinds in enumerate((('M','V'),('N','A')),1):
-        fig=hoja_resumen(path,page,recubrimiento,preview)
-        for i,k in enumerate(kinds):
-            if k!='A':
-                ax=panel(fig,i,*labels[k],model)
-                dibujar_esfuerzos(ax,model,k)
-                ajustar_etiquetas(ax)
-                fig.text(.040+.5*i,.113,'Signos locales del solver · escala gráfica de esfuerzos',fontsize=7.5,color=MUTED)
-            else:
-                ax=panel(fig,i,'Predimensionado','Áreas teóricas [cm²] · separación [cm]',model,True)
-                dibujar_predimensionado(ax,model,results)
-                # Toda la explicación fuera del dibujo.
-                fig.text(.540,.140,'Vigas: As1 / As2 (apoyos y vano). Pilares: caras según Mz.',fontsize=7.4,color=MUTED)
-                fig.text(.540,.116,'Verde: As1 en pilares / vano en vigas · rojo: As2 / apoyos.',fontsize=7.4,color=MUTED)
-                fig.text(.540,.092,'Ocre: Asw / s.  — : no calculado. Verificar cuantías mínimas.',fontsize=7.4,color=MUTED)
-                if any(z['error'] for r in results.values() for z in r['zones']):
-                    fig.text(.96,.846,'REVISAR',ha='right',fontsize=8,color=RED,weight='bold')
-        yield fig
+    for kind in ('M','N'):
+        ax=panel(fig, PAGE_RECTS[kind], *labels[kind], kind)
+        dibujar_esfuerzos(ax, model, kind)
+        encuadrar_etiquetas(ax)
+        ajustar_etiquetas(ax)
+        encuadrar_etiquetas(ax)
+    # Separadores fuera de los dibujos.
+    fig.add_artist(Line2D([.5,.5],[.565,.91],transform=fig.transFigure,color='#d4dce4',lw=.55))
+    fig.add_artist(Line2D([.06,.94],[.560,.560],transform=fig.transFigure,color='#b6c4d2',lw=.55))
+    ax=panel(fig, PAGE_RECTS['A'], 'Armado longitudinal', 'Áreas teóricas [cm²]', 'A')
+    dibujar_predimensionado(ax,model,results)
+    encuadrar_etiquetas(ax)
+    ajustar_etiquetas(ax, armado=True)
+    encuadrar_etiquetas(ax)
+    fig.text(.060,.100,'Vigas: As1 / As2 (apoyos y vano). Pilares: caras según Mz.',fontsize=7.5,color=MUTED)
+    fig.text(.060,.085,'Verde: As1 en pilares / vano en vigas · rojo: As2 / apoyos.',fontsize=7.5,color=MUTED)
+    fig.text(.060,.070,'— : no calculado. Verificar cuantías mínimas. Signos locales del solver.',fontsize=7.5,color=MUTED)
+    if any(z['error'] for r in results.values() for z in r['zones']):
+        fig.text(.940,.536,'REVISAR',ha='right',fontsize=8,color=RED,weight='bold')
+    yield fig
 
 
 def main():
@@ -546,7 +578,18 @@ def main():
     p.add_argument('archivo',type=Path)
     p.add_argument('-o','--output',type=Path)
     p.add_argument('--recubrimiento',type=float,default=3.5,help='c en cm; valor inicial de mega.py')
+    p.add_argument('--tamano', type=float, help='Factor de tamaño común de los dibujos (1.50 llena la reserva vertical)')
+    p.add_argument('--margen', type=float, help='Factor de márgenes de los dibujos')
     args=p.parse_args()
+    for arg, config, label in ((args.tamano, TAMANO_DIAGRAMAS, 'Tamaño'),
+                               (args.margen, MARGEN_DIAGRAMAS, 'Margen'),
+                               (None, FUENTE_DIAGRAMAS, 'Tipografía')):
+        if arg is not None:
+            if not math.isfinite(arg) or arg <= 0:
+                p.error(f'{label} debe ser positivo y finito')
+            config.update(dict.fromkeys(config, arg))
+        if any(not math.isfinite(v) or v <= 0 for v in config.values()):
+            p.error(f'{label} inválido en la configuración de los diagramas')
     if not args.archivo.is_file():p.error(f'No existe {args.archivo}')
     if not math.isfinite(args.recubrimiento) or args.recubrimiento<0:p.error('Recubrimiento inválido')
     output=(args.output or args.archivo.with_name(args.archivo.stem+'_resumen.pdf')).with_suffix('.pdf')
@@ -555,7 +598,6 @@ def main():
     import calculo as lib
     model=lib.FEModel2D.autocad_import(str(args.archivo))
     for section in model.sections.values():
-        # Mismas expresiones que RectangularSection.__init__ y el script anterior.
         section.c=args.recubrimiento
         section.d=section.h*100-section.c
         section.d_d2=section.h*100-2*section.c
@@ -563,20 +605,19 @@ def main():
     model.add_load_combo(COMBO,FACTORES.copy())
     model.analyze_linear()
     results=calcular_armados(model,lib)
-    # No dejar un PDF parcial si falla una ficha.
     import os, tempfile
     output.parent.mkdir(parents=True,exist_ok=True)
     fd,temp=tempfile.mkstemp(suffix='.pdf',dir=output.parent);os.close(fd)
     try:
         with PdfPages(temp,metadata={'Title':args.archivo.stem+' | Cálculo estructural',
-                                     'Subject':'Resumen de esfuerzos y áreas teóricas de calculo.py'}) as pdf:
+                                     'Subject':'Momentos, axiles y armado longitudinal en A4 vertical'}) as pdf:
             for fig in paginas_resumen(model, args.archivo, results, args.recubrimiento):
                 pdf.savefig(fig); plt.close(fig)
         os.replace(temp,output)
     finally:
         if os.path.exists(temp):os.unlink(temp)
-    print(f'PDF generado: {output.resolve()} (2 páginas)')
-    print('Áreas teóricas según calculo.py; comprobar cuantías, caras, anclajes y normativa antes de construir.')
+    print(f'PDF generado: {output.resolve()} (1 página A4 vertical)')
+    print('Momentos, axiles y armado longitudinal. Sin armado transversal.')
 
 
 if __name__=='__main__':
